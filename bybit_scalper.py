@@ -2,9 +2,9 @@
 Bybit scalping bot - PAPER TRADING (вымышленные деньги).
 
 Стратегия: интрадей на 5m свечах.
-  Вход LONG : EMA_fast > EMA_slow  +  RSI выходит из зоны перепроданности
-              (пересекает 30 снизу вверх)  +  объём выше среднего x1.3
-  Вход SHORT: зеркально (RSI пересекает 70 сверху вниз)
+  Вход LONG : EMA_fast > EMA_slow  +  RSI пересекает 50 снизу вверх
+              (подтверждение импульса в сторону тренда)  +  объём выше среднего x1.3
+  Вход SHORT: зеркально (RSI пересекает 50 сверху вниз)
   Выход     : фиксированный Take-Profit / Stop-Loss.
 
 Управление риском:
@@ -52,6 +52,7 @@ TOP_SYMBOLS = [
 EMA_FAST = 9
 EMA_SLOW = 21
 RSI_PERIOD = 14
+RSI_ENTRY_LEVEL = 50         # уровень пересечения RSI для входа
 VOL_MULTIPLIER = 1.3
 
 # Риск-менеджмент
@@ -237,11 +238,12 @@ def last_price(ex, symbol: str) -> float | None:
 def detect_signal(prev, cur) -> str | None:
     """Сигнал по двум ЗАКРЫТЫМ свечам: prev — N-1, cur — N.
 
+    Тренд + пересечение RSI_ENTRY_LEVEL в сторону тренда + объём x1.3.
     Подходят и pandas.Series (live), и dict (бэктест).
     """
     vol_ok = cur["vol"] > VOL_MULTIPLIER * cur["vol_ma"]
-    rsi_cross_up = prev["rsi"] < 30 <= cur["rsi"]
-    rsi_cross_down = prev["rsi"] > 70 >= cur["rsi"]
+    rsi_cross_up = prev["rsi"] < RSI_ENTRY_LEVEL <= cur["rsi"]
+    rsi_cross_down = prev["rsi"] > RSI_ENTRY_LEVEL >= cur["rsi"]
 
     if cur["ema_fast"] > cur["ema_slow"] and rsi_cross_up and vol_ok:
         return "long"
@@ -486,7 +488,7 @@ def simulate(frames: dict, state: State | None = None) -> State:
 def backtest(days: int = 30):
     """Честный прогон стратегии по истории: те же правила, что и в live."""
     ex = make_exchange()
-    symbols = resolve_symbols(ex)[:5]          # 5 монет, чтобы бэктест был быстрым
+    symbols = resolve_symbols(ex)
     since_ms = ex.milliseconds() - days * 86400 * 1000
     frames = {}
     for symbol in symbols:
