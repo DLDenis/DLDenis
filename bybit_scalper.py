@@ -1,5 +1,7 @@
 """
-Bybit scalping bot - PAPER TRADING (вымышленные деньги).
+Bybit scalping bot - PAPER TRADING на фьючерсах USDT-perp (swap, вымышленные деньги).
+Рыночные входы по taker 0.055% за сторону; в бэктесте закладываются комиссия
+и буфер спреда. Funding каждые 8 часов и ликвидация не моделируются.
 
 Стратегия: интрадей на 5m свечах.
   Вход LONG : EMA_fast > EMA_slow (5m)  +  1h-тренд вверх  +  RSI пересекает 50
@@ -38,14 +40,14 @@ import pandas as pd
 
 # ============================ НАСТРОЙКИ ====================================
 
-EXCHANGE_ID = "bybit"        # Bybit в ccxt (спот)
+EXCHANGE_ID = "bybit"        # Bybit в ccxt (фьючерсы USDT-perp, swap)
 TIMEFRAME = "5m"             # рабочий таймфрейм скальпинга
 CANDLE_LIMIT = 200           # сколько свечей тянуть за раз в live-цикле
 OHLCV_PAGE_LIMIT = 1000      # максимум свечей за один запрос к Bybit
 
 TOP_SYMBOLS = [
-    "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "DOGE/USDT",
-    "ZEC/USDT", "UNI/USDT", "ADA/USDT", "LINK/USDT", "AVAX/USDT",
+    "BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "XRP/USDT:USDT", "DOGE/USDT:USDT",
+    "ZEC/USDT:USDT", "UNI/USDT:USDT", "ADA/USDT:USDT", "LINK/USDT:USDT", "AVAX/USDT:USDT",
 ]
 
 # Индикаторы
@@ -65,7 +67,9 @@ MAX_LOSS_STREAK = 3            # 3 убытка подряд -> пауза
 COOLDOWN_AFTER_STREAK = 3600   # сек паузы после серии убытков
 DAILY_MAX_LOSS_PCT = 0.05      # дневной стоп 5%
 MIN_NOTIONAL = 6.0             # минимальный размер позиции в USDT
-FEE_RATE = 0.0005              # комиссия на сторону
+FEE_RATE = 0.00055             # taker фьючерсов на сторону (0.055%)
+SPREAD_PCT = 0.0005            # fallback спреда round-trip, % от неонала позиции
+SPREAD_BY_SYMBOL: dict = {}    # фактические спреды, загружаются при старте
 
 CHECK_INTERVAL = 60            # период цикла, сек
 
@@ -178,13 +182,13 @@ def make_exchange() -> ccxt.Exchange:
     ex = getattr(ccxt, EXCHANGE_ID)({
         "enableRateLimit": True,
         "timeout": 30000,
-        "options": {"defaultType": "spot"},
+        "options": {"defaultType": "swap"},
     })
     # загрузка рынков с повторными попытками (сеть бывает нестабильна)
     for attempt in range(3):
         try:
             ex.load_markets()
-            if "BTC/USDT" in ex.markets:
+            if "BTC/USDT:USDT" in ex.markets:
                 break
             log.warning(f"Рынки загрузились без спота "
                         f"({len(ex.markets)} шт.), попытка {attempt + 2}/3...")
@@ -193,10 +197,10 @@ def make_exchange() -> ccxt.Exchange:
             if attempt == 2:
                 raise
         time.sleep(5)
-    if "BTC/USDT" not in ex.markets:
+    if "BTC/USDT:USDT" not in ex.markets:
         # диагностика: сырой список символов с биржи
         try:
-            resp = ex.public_get_v5_market_instruments_info({"category": "spot", "limit": 10})
+            resp = ex.public_get_v5_market_instruments_info({"category": "linear", "limit": 10})
             items = (resp.get("result") or {}).get("list") or []
             log.warning(f"Диагностика: Bybit вернул {len(items)} инструментов "
                         f"в пробном запросе; первый: {items[0] if items else 'пусто'}")
@@ -231,6 +235,21 @@ def fetch_1h_trend(ex, symbol: str):
     except Exception as e:
         log.warning(f"{symbol}: не удалось получить 1h-свечи: {e}")
         return None
+
+def fetch_spreads(ex, symbols: list[str]):
+    """Фактические спреды (ask-bid)/mid по монетам при старте; на ошибку — fallback."""
+    for symbol in symbols:
+        try:
+            t = ex.fetch_ticker(symbol)
+            bid, ask = t.get("bid"), t.get("ask")
+            if not bid or not ask:
+                ob = ex.fetch_order_book(symbol, limit=1)
+                bid, ask = ob["bids"][0][0], ob["asks"][0][0]
+            SPREAD_BY_SYMBOL[symbol] = (ask - bid) / ((ask + bid) / 2)
+        except Exception as e:
+            log.warning(f"{symbol}: спред недоступен ({e}), используется {SPREAD_PCT}")
+            SPREAD_BY_SYMBOL[symbol] = SPREAD_PCT
+
 
 def fetch_ohlcv_df(ex, symbol: str) -> pd.DataFrame | None:
     """Свечи -> DataFrame с индикаторами и 1h-трендом. None при ошибке."""
@@ -305,7 +324,7 @@ def position_size(balance: float, entry: float, sl: float) -> float:
     if per_unit_loss <= 0:
         return 0.0
     qty = risk_usd / per_unit_loss
-    # не используем больше 30% баланса как маржу
+    # неонал позиции не больше 30% баланса (плечо ~3.3x)
     qty = min(qty, balance * 0.30 / entry)
     if qty * entry < MIN_NOTIONAL:
         return 0.0
@@ -379,6 +398,7 @@ class PaperEngine:
         direction = 1 if p.side == "long" else -1
         pnl = (exit_price - p.entry) * direction * p.qty
         pnl -= (p.entry + exit_price) * p.qty * FEE_RATE
+        pnl -= SPREAD_BY_SYMBOL.get(symbol, SPREAD_PCT) * p.entry * p.qty
         st.balance += pnl
         st.trades.append({
             "symbol": symbol, "side": p.side, "entry": p.entry,
@@ -469,6 +489,7 @@ def scan_and_trade(ex, engine: PaperEngine, symbols: list[str]):
 def run(once: bool = False):
     ex = make_exchange()
     symbols = resolve_symbols(ex)
+    fetch_spreads(ex, symbols)
     st = State.load()
     engine = PaperEngine(st, now=time.time)
     log.info(f"Старт. Баланс: {st.balance:.2f}$ | позиций: {len(st.positions)}")
@@ -535,6 +556,7 @@ def backtest(days: int = 30):
     """Честный прогон стратегии по истории: те же правила, что и в live."""
     ex = make_exchange()
     symbols = resolve_symbols(ex)
+    fetch_spreads(ex, symbols)
     since_ms = ex.milliseconds() - days * 86400 * 1000
     frames = {}
     for symbol in symbols:

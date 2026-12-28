@@ -71,7 +71,8 @@ def test_open_tp_close():
     assert abs(p.qty - 0.9) < 1e-9
     eng.manage_price("BTC/USDT", p.tp)
     assert len(st.trades) == 1 and st.trades[0]["reason"] == "take-profit"
-    expected = (p.tp - p.entry) * p.qty - (p.entry + p.tp) * p.qty * m.FEE_RATE
+    expected = ((p.tp - p.entry) * p.qty - (p.entry + p.tp) * p.qty * m.FEE_RATE
+                - m.SPREAD_PCT * p.entry * p.qty)
     assert expected > 0
     assert abs(st.balance - (300.0 + expected)) < 1e-9
     assert st.loss_streak == 0
@@ -82,7 +83,8 @@ def test_open_sl_close():
     eng.open_if_signal("BTC/USDT", "long", 100.0)
     p = st.positions["BTC/USDT"]
     eng.manage_price("BTC/USDT", p.sl)
-    expected = (p.sl - p.entry) * p.qty - (p.entry + p.sl) * p.qty * m.FEE_RATE
+    expected = ((p.sl - p.entry) * p.qty - (p.entry + p.sl) * p.qty * m.FEE_RATE
+                - m.SPREAD_PCT * p.entry * p.qty)
     assert expected < 0
     assert abs(st.balance - (300.0 + expected)) < 1e-9
     assert st.loss_streak == 1
@@ -186,8 +188,9 @@ def test_simulate_take_profit():
     assert tr["reason"] == "take-profit"
     assert tr["entry"] == 100          # вход по open следующей свечи, не по close=77
     assert abs(tr["qty"] - 0.9) < 1e-9
-    expected = (tr["exit"] - tr["entry"]) * tr["qty"] \
-        - (tr["entry"] + tr["exit"]) * tr["qty"] * m.FEE_RATE
+    expected = ((tr["exit"] - tr["entry"]) * tr["qty"]
+                - (tr["entry"] + tr["exit"]) * tr["qty"] * m.FEE_RATE
+                - m.SPREAD_PCT * tr["entry"] * tr["qty"])
     assert abs(st.balance - (300.0 + expected)) < 1e-9
 
 
