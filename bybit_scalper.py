@@ -2,10 +2,10 @@
 Bybit scalping bot - PAPER TRADING (вымышленные деньги).
 
 Стратегия: интрадей на 5m свечах.
-  Вход LONG : EMA_fast > EMA_slow  +  RSI пересекает 50 снизу вверх
-              (подтверждение импульса в сторону тренда)  +  объём выше среднего x1.3
-  Вход SHORT: зеркально (RSI пересекает 50 сверху вниз)
-  Выход     : фиксированный Take-Profit / Stop-Loss.
+  Вход LONG : EMA_fast > EMA_slow (5m)  +  1h-тренд вверх  +  RSI пересекает 50
+              снизу вверх  +  объём выше среднего x1.3
+  Вход SHORT: зеркально (1h-тренд вниз, RSI пересекает 50 сверху вниз)
+  Выход     : фиксированный Take-Profit 1.8% / Stop-Loss 0.6% (R:R = 3:1).
 
 Управление риском:
   - риск на сделку = 1% от текущего баланса
@@ -59,7 +59,7 @@ VOL_MULTIPLIER = 1.3
 START_BALANCE = 300.0          # стартовый баланс, USD
 RISK_PER_TRADE = 0.01          # 1% баланса риска на сделку
 STOP_LOSS_PCT = 0.006          # стоп 0.6%
-TAKE_PROFIT_PCT = 0.012        # тейк 1.2%  (R:R = 2:1)
+TAKE_PROFIT_PCT = 0.018        # тейк 1.8%  (R:R = 3:1)
 MAX_POSITIONS = 3
 MAX_LOSS_STREAK = 3            # 3 убытка подряд -> пауза
 COOLDOWN_AFTER_STREAK = 3600   # сек паузы после серии убытков
@@ -150,6 +150,28 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["vol_ma"] = df["vol"].rolling(20).mean()
     return df
 
+def add_1h_trend(df: pd.DataFrame) -> pd.DataFrame:
+    """Колонки trend_1h_up/down: направление EMA9/EMA21 на 1h по последней
+    ЗАКРЫТОЙ часовой свече (для каждой 5m-свечи, без lookahead)."""
+    dt = pd.to_datetime(df["ts"], unit="ms")
+    df1 = df.set_index(dt).resample("1h").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last", "vol": "sum"}).dropna()
+    if len(df1) < EMA_SLOW + 1:
+        df["trend_1h_up"] = False
+        df["trend_1h_down"] = False
+        return df
+    df1["e9"] = ema(df1["close"], EMA_FAST)
+    df1["e21"] = ema(df1["close"], EMA_SLOW)
+    hour_ms = (df1.index - pd.Timestamp("1970-01-01")) // pd.Timedelta(milliseconds=1)
+    s9 = pd.Series(df1["e9"].values, index=hour_ms)
+    s21 = pd.Series(df1["e21"].values, index=hour_ms)
+    closed_hour = (df["ts"] // 3600000) * 3600000 - 3600000
+    df["e9_1h"] = closed_hour.map(s9)
+    df["e21_1h"] = closed_hour.map(s21)
+    df["trend_1h_up"] = df["e9_1h"] > df["e21_1h"]
+    df["trend_1h_down"] = df["e9_1h"] < df["e21_1h"]
+    return df
+
 # ============================ БИРЖА ========================================
 
 def make_exchange() -> ccxt.Exchange:
@@ -195,15 +217,36 @@ def resolve_symbols(ex) -> list[str]:
         log.warning(f"Пропущены (нет на бирже): {skipped}")
     return ok
 
+def fetch_1h_trend(ex, symbol: str):
+    """(up, down) по последней ЗАКРЫТОЙ 1h-свече; None при ошибке."""
+    try:
+        raw = ex.fetch_ohlcv(symbol, "1h", limit=50)
+        if len(raw) < EMA_SLOW + 2:
+            return None
+        df1 = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "vol"])
+        df1["ema_fast"] = ema(df1["close"], EMA_FAST)
+        df1["ema_slow"] = ema(df1["close"], EMA_SLOW)
+        c = df1.iloc[-2]
+        return bool(c["ema_fast"] > c["ema_slow"]), bool(c["ema_fast"] < c["ema_slow"])
+    except Exception as e:
+        log.warning(f"{symbol}: не удалось получить 1h-свечи: {e}")
+        return None
+
 def fetch_ohlcv_df(ex, symbol: str) -> pd.DataFrame | None:
-    """Свечи -> DataFrame с индикаторами. Возвращает None при ошибке."""
+    """Свечи -> DataFrame с индикаторами и 1h-трендом. None при ошибке."""
     try:
         raw = ex.fetch_ohlcv(symbol, TIMEFRAME, limit=CANDLE_LIMIT)
         df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "vol"])
-        return add_indicators(df)
+        df = add_indicators(df)
     except Exception as e:
         log.warning(f"{symbol}: не удалось получить свечи: {e}")
         return None
+    trend = fetch_1h_trend(ex, symbol)
+    if trend is None:
+        return None
+    df["trend_1h_up"] = trend[0]
+    df["trend_1h_down"] = trend[1]
+    return df
 
 def fetch_ohlcv_range(ex, symbol: str, since_ms: int) -> list:
     """ВСЕ свечи с since_ms до сейчас, постранично.
@@ -238,16 +281,18 @@ def last_price(ex, symbol: str) -> float | None:
 def detect_signal(prev, cur) -> str | None:
     """Сигнал по двум ЗАКРЫТЫМ свечам: prev — N-1, cur — N.
 
-    Тренд + пересечение RSI_ENTRY_LEVEL в сторону тренда + объём x1.3.
-    Подходят и pandas.Series (live), и dict (бэктест).
+    5m-тренд + 1h-тренд в ту же сторону + пересечение RSI_ENTRY_LEVEL
+    в сторону тренда + объём x1.3. Подходят pandas.Series и dict.
     """
     vol_ok = cur["vol"] > VOL_MULTIPLIER * cur["vol_ma"]
     rsi_cross_up = prev["rsi"] < RSI_ENTRY_LEVEL <= cur["rsi"]
     rsi_cross_down = prev["rsi"] > RSI_ENTRY_LEVEL >= cur["rsi"]
 
-    if cur["ema_fast"] > cur["ema_slow"] and rsi_cross_up and vol_ok:
+    if (cur["ema_fast"] > cur["ema_slow"] and cur["trend_1h_up"]
+            and rsi_cross_up and vol_ok):
         return "long"
-    if cur["ema_fast"] < cur["ema_slow"] and rsi_cross_down and vol_ok:
+    if (cur["ema_fast"] < cur["ema_slow"] and cur["trend_1h_down"]
+            and rsi_cross_down and vol_ok):
         return "short"
     return None
 
@@ -452,7 +497,8 @@ def simulate(frames: dict, state: State | None = None) -> State:
     """Прокатывает исторические свечи через PaperEngine — те же правила, что в live.
 
     frames: symbol -> DataFrame с колонками
-            ts, open, high, low, close, vol, ema_fast, ema_slow, rsi, vol_ma.
+            ts, open, high, low, close, vol, ema_fast, ema_slow, rsi, vol_ma,
+            trend_1h_up, trend_1h_down.
     Сигнал на закрытии свечи N -> вход по открытию свечи N+1 (в live вход
     происходит по текущей цене сразу после закрытия сигнальной свечи).
     """
@@ -500,7 +546,7 @@ def backtest(days: int = 30):
             log.warning(f"{symbol}: недостаточно данных ({len(raw)} свечей)")
             continue
         df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "vol"])
-        frames[symbol] = add_indicators(df)
+        frames[symbol] = add_1h_trend(add_indicators(df))
         log.info(f"{symbol}: загружено свечей {len(df)}")
 
     st = simulate(frames)
@@ -511,7 +557,7 @@ def backtest(days: int = 30):
     log.info(f"БЭКТЕСТ {days} дн., монет: {len(frames)} | сделок: {total} | "
              f"PnL={pnl:+.2f}$ | баланс={st.balance:.2f}$ | "
              f"winrate={wr:.0%} (wins={wins}, losses={total - wins})")
-    log.info("Ориентир: безубыточный winrate при R:R 2:1 ≈ 33% (с комиссией чуть выше).")
+    log.info("Ориентир: безубыточный winrate при R:R 3:1 ≈ 25% (с комиссией чуть выше).")
 
 # ============================ CLI ==========================================
 
