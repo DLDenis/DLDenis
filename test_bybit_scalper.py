@@ -32,20 +32,27 @@ def test_position_size():
 
 
 def test_detect_signal():
-    prev = {"rsi": 29.0, "ema_fast": 95.0, "ema_slow": 100.0}
-    cur = {"rsi": 31.0, "ema_fast": 110.0, "ema_slow": 100.0,
-           "vol": 200.0, "vol_ma": 100.0}
+    prev = {"rsi": 49.0, "ema_fast": 95.0, "ema_slow": 100.0}
+    cur = {"rsi": 51.0, "ema_fast": 110.0, "ema_slow": 100.0,
+           "vol": 200.0, "vol_ma": 100.0,
+           "trend_1h_up": True, "trend_1h_down": False}
     assert m.detect_signal(prev, cur) == "long"
 
-    prev_short = {"rsi": 71.0}
-    cur_short = {"rsi": 69.0, "ema_fast": 90.0, "ema_slow": 100.0,
-                 "vol": 200.0, "vol_ma": 100.0}
+    prev_short = {"rsi": 51.0}
+    cur_short = {"rsi": 49.0, "ema_fast": 90.0, "ema_slow": 100.0,
+                 "vol": 200.0, "vol_ma": 100.0,
+                 "trend_1h_up": False, "trend_1h_down": True}
     assert m.detect_signal(prev_short, cur_short) == "short"
 
     # нет объёмного всплеска -> сигнала нет
     assert m.detect_signal(prev, dict(cur, vol=100.0)) is None
-    # RSI не пересекал уровень -> сигнала нет
-    assert m.detect_signal({"rsi": 35.0}, cur) is None
+    # RSI не пересекал уровень 50 -> сигнала нет
+    assert m.detect_signal({"rsi": 55.0}, cur) is None
+    # старое условие (пересечение 30) больше не даёт сигнала
+    assert m.detect_signal({"rsi": 29.0}, dict(cur, rsi=31.0)) is None
+    # 1h-тренд против позиции -> сигнала нет
+    assert m.detect_signal(prev, dict(cur, trend_1h_up=False)) is None
+    assert m.detect_signal(prev_short, dict(cur_short, trend_1h_down=False)) is None
     # SHORT требует строгого ema_fast < ema_slow
     assert m.detect_signal(prev_short,
                            dict(cur_short, ema_fast=100.0)) is None
@@ -64,7 +71,8 @@ def test_open_tp_close():
     assert abs(p.qty - 0.9) < 1e-9
     eng.manage_price("BTC/USDT", p.tp)
     assert len(st.trades) == 1 and st.trades[0]["reason"] == "take-profit"
-    expected = (p.tp - p.entry) * p.qty - (p.entry + p.tp) * p.qty * m.FEE_RATE
+    expected = ((p.tp - p.entry) * p.qty - (p.entry + p.tp) * p.qty * m.FEE_RATE
+                - m.SPREAD_PCT * p.entry * p.qty)
     assert expected > 0
     assert abs(st.balance - (300.0 + expected)) < 1e-9
     assert st.loss_streak == 0
@@ -75,7 +83,8 @@ def test_open_sl_close():
     eng.open_if_signal("BTC/USDT", "long", 100.0)
     p = st.positions["BTC/USDT"]
     eng.manage_price("BTC/USDT", p.sl)
-    expected = (p.sl - p.entry) * p.qty - (p.entry + p.sl) * p.qty * m.FEE_RATE
+    expected = ((p.sl - p.entry) * p.qty - (p.entry + p.sl) * p.qty * m.FEE_RATE
+                - m.SPREAD_PCT * p.entry * p.qty)
     assert expected < 0
     assert abs(st.balance - (300.0 + expected)) < 1e-9
     assert st.loss_streak == 1
@@ -84,9 +93,10 @@ def test_open_sl_close():
 
 def test_live_bar_processed_once():
     eng, st, _ = make_engine()
-    prev = {"ts": T - STEP, "rsi": 29.0, "ema_fast": 95.0, "ema_slow": 100.0}
-    cur = {"ts": T, "rsi": 31.0, "ema_fast": 110.0, "ema_slow": 100.0,
-           "vol": 200.0, "vol_ma": 100.0}
+    prev = {"ts": T - STEP, "rsi": 49.0, "ema_fast": 95.0, "ema_slow": 100.0}
+    cur = {"ts": T, "rsi": 51.0, "ema_fast": 110.0, "ema_slow": 100.0,
+           "vol": 200.0, "vol_ma": 100.0,
+           "trend_1h_up": True, "trend_1h_down": False}
     assert eng.process_live_bar("BTC/USDT", prev, cur, 100.0) is True
     assert len(st.positions) == 1
     # тот же бар на следующем цикле не обрабатывается
@@ -150,22 +160,22 @@ def test_state_roundtrip():
 
 def make_frame(third_bar_high, third_bar_low):
     rows = [
-        # б0: RSI низкий, тренд вниз
+        # б0: RSI ниже 50, тренд вниз
         dict(ts=T, open=100, high=101, low=99, close=100, vol=100,
-             ema_fast=90, ema_slow=100, rsi=20, vol_ma=100),
-        # б1: RSI приближается к 30, пересечения ещё нет
+             ema_fast=90, ema_slow=100, rsi=40, vol_ma=100, trend_1h_up=True, trend_1h_down=False),
+        # б1: RSI приближается к 50, пересечения ещё нет
         dict(ts=T + STEP, open=100, high=101, low=99, close=100, vol=100,
-             ema_fast=95, ema_slow=100, rsi=29, vol_ma=100),
-        # б2: RSI пересёк 30 вверх + тренд вверх + объём x2 -> сигнал LONG.
+             ema_fast=95, ema_slow=100, rsi=45, vol_ma=100, trend_1h_up=True, trend_1h_down=False),
+        # б2: RSI пересёк 50 вверх + тренд вверх + объём x2 -> сигнал LONG.
         # close намеренно 77: вход должен быть по OPEN следующей свечи, не по close.
         dict(ts=T + 2 * STEP, open=100, high=102, low=76, close=77, vol=200,
-             ema_fast=110, ema_slow=100, rsi=31, vol_ma=100),
-        # б3: вход по open=100 -> SL=99.4, TP=101.2
+             ema_fast=110, ema_slow=100, rsi=55, vol_ma=100, trend_1h_up=True, trend_1h_down=False),
+        # б3: вход по open=100 -> SL=99.4, TP=101.8
         dict(ts=T + 3 * STEP, open=100, high=third_bar_high, low=third_bar_low,
-             close=101, vol=100, ema_fast=110, ema_slow=100, rsi=50, vol_ma=100),
+             close=101, vol=100, ema_fast=110, ema_slow=100, rsi=60, vol_ma=100, trend_1h_up=True, trend_1h_down=False),
         # б4: тихая свеча
         dict(ts=T + 4 * STEP, open=101, high=101.5, low=100.5, close=101, vol=100,
-             ema_fast=110, ema_slow=100, rsi=50, vol_ma=100),
+             ema_fast=110, ema_slow=100, rsi=60, vol_ma=100, trend_1h_up=True, trend_1h_down=False),
     ]
     return pd.DataFrame(rows)
 
@@ -178,8 +188,9 @@ def test_simulate_take_profit():
     assert tr["reason"] == "take-profit"
     assert tr["entry"] == 100          # вход по open следующей свечи, не по close=77
     assert abs(tr["qty"] - 0.9) < 1e-9
-    expected = (tr["exit"] - tr["entry"]) * tr["qty"] \
-        - (tr["entry"] + tr["exit"]) * tr["qty"] * m.FEE_RATE
+    expected = ((tr["exit"] - tr["entry"]) * tr["qty"]
+                - (tr["entry"] + tr["exit"]) * tr["qty"] * m.FEE_RATE
+                - m.SPREAD_PCT * tr["entry"] * tr["qty"])
     assert abs(st.balance - (300.0 + expected)) < 1e-9
 
 
@@ -189,6 +200,14 @@ def test_simulate_sl_priority_inside_bar():
     assert len(st.trades) == 1
     assert st.trades[0]["reason"] == "stop-loss"
     assert st.loss_streak == 1
+
+
+def test_simulate_1h_filter_blocks():
+    # 1h-тренд против позиции запрещает все входы
+    frame = make_frame(102, 99.5)
+    frame["trend_1h_up"] = False
+    st = m.simulate({"BTC/USDT": frame})
+    assert len(st.trades) == 0
 
 
 class FakeExchange:
