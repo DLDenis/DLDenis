@@ -72,6 +72,9 @@ SPREAD_PCT = 0.0005            # fallback спреда round-trip, % от нео
 SPREAD_BY_SYMBOL: dict = {}    # фактические спреды, загружаются при старте
 
 CHECK_INTERVAL = 60            # период цикла, сек
+RATE_LIMIT_MS = 1200           # минимальный интервал между запросами к Bybit
+RETRY_ATTEMPTS = 4             # повторов запроса при 10006/сетевых ошибках
+TREND_1H_CACHE_TTL = 300       # кэш 1h-тренда, сек (5 минут)
 
 STATE_FILE = "paper_state.json"
 LOG_FILE = "bybit_scalper.log"
@@ -178,9 +181,31 @@ def add_1h_trend(df: pd.DataFrame) -> pd.DataFrame:
 
 # ============================ БИРЖА ========================================
 
+def is_rate_limit_error(e: Exception) -> bool:
+    msg = str(e)
+    return (isinstance(e, ccxt.RateLimitExceeded) or "10006" in msg
+            or "too many visits" in msg.lower() or "rate limit" in msg.lower())
+
+def call_with_retry(fn, attempts: int = RETRY_ATTEMPTS, sleep=None):
+    """Вызов с повторами и экспоненциальной паузой при 10006 и сетевых ошибках."""
+    sleep = sleep or time.sleep
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except (ccxt.NetworkError, ccxt.RequestTimeout, ccxt.ExchangeError,
+                ccxt.RateLimitExceeded) as e:
+            retryable = (isinstance(e, (ccxt.NetworkError, ccxt.RequestTimeout))
+                         or is_rate_limit_error(e))
+            if not retryable or attempt == attempts - 1:
+                raise
+            delay = 2 ** attempt
+            log.warning(f"Запрос не удался ({e}); повтор {attempt + 2}/{attempts} через {delay}с")
+            sleep(delay)
+
 def make_exchange() -> ccxt.Exchange:
     ex = getattr(ccxt, EXCHANGE_ID)({
         "enableRateLimit": True,
+        "rateLimit": RATE_LIMIT_MS,
         "timeout": 30000,
         "options": {"defaultType": "swap"},
     })
@@ -221,29 +246,41 @@ def resolve_symbols(ex) -> list[str]:
         log.warning(f"Пропущены (нет на бирже): {skipped}")
     return ok
 
+_1H_TREND_CACHE: dict = {}   # symbol -> (timestamp, up, down)
+
+
 def fetch_1h_trend(ex, symbol: str):
-    """(up, down) по последней ЗАКРЫТОЙ 1h-свече; None при ошибке."""
+    """(up, down) по последней ЗАКРЫТОЙ 1h-свече; кэш на TREND_1H_CACHE_TTL сек."""
+    now = time.time()
+    cached = _1H_TREND_CACHE.get(symbol)
+    if cached and now - cached[0] < TREND_1H_CACHE_TTL:
+        return cached[1], cached[2]
     try:
-        raw = ex.fetch_ohlcv(symbol, "1h", limit=50)
+        raw = call_with_retry(lambda: ex.fetch_ohlcv(symbol, "1h", limit=50))
         if len(raw) < EMA_SLOW + 2:
             return None
         df1 = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "vol"])
         df1["ema_fast"] = ema(df1["close"], EMA_FAST)
         df1["ema_slow"] = ema(df1["close"], EMA_SLOW)
         c = df1.iloc[-2]
-        return bool(c["ema_fast"] > c["ema_slow"]), bool(c["ema_fast"] < c["ema_slow"])
+        result = (bool(c["ema_fast"] > c["ema_slow"]),
+                  bool(c["ema_fast"] < c["ema_slow"]))
+        _1H_TREND_CACHE[symbol] = (now, *result)
+        return result
     except Exception as e:
         log.warning(f"{symbol}: не удалось получить 1h-свечи: {e}")
+        if cached:
+            return cached[1], cached[2]
         return None
 
 def fetch_spreads(ex, symbols: list[str]):
     """Фактические спреды (ask-bid)/mid по монетам при старте; на ошибку — fallback."""
     for symbol in symbols:
         try:
-            t = ex.fetch_ticker(symbol)
+            t = call_with_retry(lambda: ex.fetch_ticker(symbol))
             bid, ask = t.get("bid"), t.get("ask")
             if not bid or not ask:
-                ob = ex.fetch_order_book(symbol, limit=1)
+                ob = call_with_retry(lambda: ex.fetch_order_book(symbol, limit=1))
                 bid, ask = ob["bids"][0][0], ob["asks"][0][0]
             SPREAD_BY_SYMBOL[symbol] = (ask - bid) / ((ask + bid) / 2)
         except Exception as e:
@@ -254,7 +291,7 @@ def fetch_spreads(ex, symbols: list[str]):
 def fetch_ohlcv_df(ex, symbol: str) -> pd.DataFrame | None:
     """Свечи -> DataFrame с индикаторами и 1h-трендом. None при ошибке."""
     try:
-        raw = ex.fetch_ohlcv(symbol, TIMEFRAME, limit=CANDLE_LIMIT)
+        raw = call_with_retry(lambda: ex.fetch_ohlcv(symbol, TIMEFRAME, limit=CANDLE_LIMIT))
         df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "vol"])
         df = add_indicators(df)
     except Exception as e:
@@ -276,7 +313,7 @@ def fetch_ohlcv_range(ex, symbol: str, since_ms: int) -> list:
     by_ts = {}
     prev_last = -1
     while True:
-        batch = ex.fetch_ohlcv(symbol, TIMEFRAME, since=since_ms, limit=OHLCV_PAGE_LIMIT)
+        batch = call_with_retry(lambda: ex.fetch_ohlcv(symbol, TIMEFRAME, since=since_ms, limit=OHLCV_PAGE_LIMIT))
         if not batch:
             break
         for candle in batch:
@@ -290,7 +327,7 @@ def fetch_ohlcv_range(ex, symbol: str, since_ms: int) -> list:
 
 def last_price(ex, symbol: str) -> float | None:
     try:
-        return ex.fetch_ticker(symbol)["last"]
+        return call_with_retry(lambda: ex.fetch_ticker(symbol))["last"]
     except Exception as e:
         log.warning(f"{symbol}: нет цены: {e}")
         return None
@@ -480,9 +517,7 @@ def scan_and_trade(ex, engine: PaperEngine, symbols: list[str]):
         df = fetch_ohlcv_df(ex, symbol)
         if df is None or len(df) < EMA_SLOW + 5:
             continue
-        price = last_price(ex, symbol)
-        if price is None:
-            continue
+        price = float(df["close"].iloc[-1])
         engine.process_live_bar(symbol, df.iloc[-3], df.iloc[-2], price)
         time.sleep(ex.rateLimit / 1000)
 

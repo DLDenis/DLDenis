@@ -234,6 +234,51 @@ def test_fetch_ohlcv_range_pagination():
     assert len({c[0] for c in raw}) == 8640  # без дублей
 
 
+def test_call_with_retry_rate_limit():
+    import ccxt
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise ccxt.ExchangeError('bybit {"retCode":10006,"retMsg":"Too many visits"}')
+        return 42
+
+    assert m.call_with_retry(fn, sleep=lambda s: None) == 42
+    assert calls["n"] == 3
+
+
+def test_call_with_retry_other_error():
+    import ccxt
+
+    def fn():
+        raise ccxt.ExchangeError("bad symbol")
+
+    raised = False
+    try:
+        m.call_with_retry(fn, sleep=lambda s: None)
+    except ccxt.ExchangeError:
+        raised = True
+    assert raised
+
+
+def test_1h_trend_cache():
+    class FakeOHLCV:
+        def __init__(self):
+            self.calls = 0
+
+        def fetch_ohlcv(self, symbol, timeframe, since=None, limit=1000):
+            self.calls += 1
+            return [[1700000000000 + i * 3600000, 100 + i, 101 + i, 99 + i, 100 + i, 10]
+                    for i in range(30)]
+
+    m._1H_TREND_CACHE.clear()
+    ex = FakeOHLCV()
+    first = m.fetch_1h_trend(ex, "BTC/USDT:USDT")
+    second = m.fetch_1h_trend(ex, "BTC/USDT:USDT")
+    assert first == second and ex.calls == 1
+
+
 def run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
